@@ -1,6 +1,7 @@
 import argparse
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 
@@ -10,10 +11,13 @@ COLUMNS = [
     "analista", "fecha_resolucion", "sla_horas", "fecha_corte",
 ]
 INCIDENT_COLUMNS = ["fila_datos", "ticket_id", "campo", "incidencia", "valor_original"]
+SLA_HOURS = {"Alta": 8, "Media": 24, "Baja": 72}
+WORKDAY_START = 8 * 3600
+WORKDAY_END = 17 * 3600
 CATALOGS = {
     "estado": ("Abierto", "Cerrado"),
     "categoria": ("Accesos", "Aplicaciones", "Conectividad", "Equipos"),
-    "prioridad": ("Alta", "Media", "Baja"),
+    "prioridad": SLA_HOURS,
 }
 
 
@@ -41,28 +45,43 @@ def parse_dates(values: pd.Series) -> pd.Series:
     return result
 
 
+def business_seconds_at(values: pd.Series) -> np.ndarray:
+    """Cuenta segundos hábiles acumulados desde una fecha de referencia."""
+    timestamps = values.to_numpy(dtype="datetime64[s]")
+    days = timestamps.astype("datetime64[D]")
+    seconds_of_day = (timestamps - days).astype("int64")
+    workday_length = WORKDAY_END - WORKDAY_START
+    complete_days = np.busday_count("1970-01-01", days)
+    partial_day = np.clip(seconds_of_day - WORKDAY_START, 0, workday_length)
+    return complete_days * workday_length + partial_day * np.is_busday(days)
+
+
 def prepare_tickets(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    missing = set(COLUMNS).difference(raw.columns)
+    missing = set(COLUMNS).difference(raw.columns, {"sla_horas"})
     if missing:
         raise ValueError(f"Faltan columnas obligatorias: {', '.join(sorted(missing))}")
 
-    raw = raw[COLUMNS].reset_index(drop=True).astype("string").fillna("")
+    raw = raw.reindex(columns=COLUMNS).reset_index(drop=True).astype("string").fillna("")
     clean = raw.apply(lambda column: column.str.strip())
     clean["ticket_id"] = clean["ticket_id"].str.upper()
-    invalid = pd.Series(False, index=raw.index)
+    excluded = pd.Series(False, index=raw.index)
+    insufficient = pd.Series(False, index=raw.index)
     incidents = []
 
     def report(mask: pd.Series, field: str, issue: str) -> None:
-        invalid.loc[mask] = True
         for index in raw.index[mask]:
             incidents.append((index + 1, clean.at[index, "ticket_id"], field,
                               issue, raw.at[index, field]))
 
-    report(clean["ticket_id"].eq(""), "ticket_id", "id_ausente")
+    missing_id = clean["ticket_id"].eq("")
+    report(missing_id, "ticket_id", "id_ausente")
+    excluded |= missing_id
     for field, canonical in CATALOGS.items():
         lookup = {value.casefold(): value for value in canonical}
         clean[field] = text_key(clean[field]).map(lookup)
         report(clean[field].isna(), field, "valor_fuera_de_catalogo")
+    excluded |= clean["categoria"].isna()
+    insufficient |= clean["estado"].isna() | clean["prioridad"].isna()
 
     for field in ("fecha_apertura", "fecha_resolucion", "fecha_corte"):
         supplied = clean[field].ne("")
@@ -83,22 +102,50 @@ def prepare_tickets(raw: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     report(clean["fecha_resolucion"].gt(clean["fecha_corte"]), "fecha_resolucion",
            "resolucion_posterior_al_corte")
 
-    clean["sla_horas"] = pd.to_numeric(clean["sla_horas"], errors="coerce")
-    valid_sla = clean["sla_horas"].gt(0) & clean["sla_horas"].lt(float("inf"))
-    report(~valid_sla.fillna(False), "sla_horas", "sla_invalido")
+    end = clean["fecha_resolucion"].where(closed, clean["fecha_corte"])
+    insufficient |= (
+        clean["fecha_apertura"].isna() | end.isna()
+        | (opened & resolution_supplied)
+        | end.lt(clean["fecha_apertura"])
+        | end.gt(clean["fecha_corte"])
+    )
+    supplied_sla = clean["sla_horas"].ne("")
+    source_sla = pd.to_numeric(clean["sla_horas"], errors="coerce")
+    clean["sla_horas"] = clean["prioridad"].map(SLA_HOURS).astype("Int64")
+    mismatch = ~source_sla.eq(clean["sla_horas"]).fillna(False)
+    report(supplied_sla & clean["sla_horas"].notna() & mismatch,
+           "sla_horas", "sla_distinto_de_prioridad")
 
-    valid = clean.loc[~invalid]
-    unique = valid.drop_duplicates()
+    clean["estado_sla"] = pd.Series("no_evaluable", index=clean.index, dtype="string")
+    evaluable = ~excluded & ~insufficient
+    elapsed_seconds = (
+        business_seconds_at(end.loc[evaluable])
+        - business_seconds_at(clean.loc[evaluable, "fecha_apertura"])
+    )
+    on_time = pd.Series(False, index=clean.index)
+    on_time.loc[evaluable] = elapsed_seconds <= clean.loc[evaluable, "sla_horas"] * 3600
+    clean.loc[evaluable & opened & ~on_time, "estado_sla"] = "abierto_vencido"
+    clean.loc[evaluable & opened & on_time, "estado_sla"] = "abierto_dentro_del_plazo"
+    clean.loc[evaluable & closed & ~on_time, "estado_sla"] = "resuelto_fuera_de_plazo"
+    clean.loc[evaluable & closed & on_time, "estado_sla"] = "cumplido"
+
+    evaluable_ids = clean.loc[evaluable, "ticket_id"]
+    incomplete_duplicate = ~excluded & insufficient & clean["ticket_id"].isin(evaluable_ids)
+    report(incomplete_duplicate, "ticket_id", "duplicado_no_evaluable")
+    excluded |= incomplete_duplicate
+
+    candidates = clean.loc[~excluded]
+    unique = candidates.drop_duplicates()
     conflict_ids = unique.loc[unique["ticket_id"].duplicated(), "ticket_id"]
-    conflicts = ~invalid & clean["ticket_id"].isin(conflict_ids)
+    conflicts = ~excluded & clean["ticket_id"].isin(conflict_ids)
     report(conflicts, "ticket_id", "duplicado_en_conflicto")
-    duplicates = valid.index[valid.duplicated()]
-    report(~invalid & clean.index.isin(duplicates), "ticket_id", "duplicado_identico")
+    duplicates = ~excluded & ~conflicts & clean.index.isin(candidates.index[candidates.duplicated()])
+    report(duplicates, "ticket_id", "duplicado_identico")
 
     log = pd.DataFrame(incidents, columns=INCIDENT_COLUMNS).sort_values(
         "fila_datos", kind="stable", ignore_index=True
     )
-    return clean.loc[~invalid].reset_index(drop=True), log
+    return clean.loc[~(excluded | conflicts | duplicates)].reset_index(drop=True), log
 
 
 def main() -> None:
